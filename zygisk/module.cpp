@@ -1,4 +1,4 @@
-// MCHook - Zygisk module
+// MCHook - Zygisk module (v1.3, low-footprint)
 // 目标: 中国移动 (com.greenpoint.android.mc10086.activity)
 //
 // 背景 (逆向结论):
@@ -11,11 +11,13 @@
 //   key 取值: emu / appmo / root / frida / hook / xposed / proxy / mitm / usb / signature ...
 //   XSpace(999) 与真实第二用户都在 appmo 上命中 -> 判据是 "当前用户 != 0".
 //
-// 本模块做法:
-//   不去伪造 uid, 也不去碰 ART 内部结构, 而是拦 JNI 的 RegisterNatives.
-//   壳动态注册 H 的方法时, 我们把 "gha" 的函数指针换成自己的实现,
-//   对 "appmo" 返回 0(无风险), 其余 key 原样转发给壳的原始实现.
-//   全程不加载任何 Xposed 类, 因此壳的 de.robv.android.xposed 注入检测不会命中.
+// v1.3:
+//   1. 非目标进程: 标记 DLCLOSE_MODULE_LIBRARY, postSpecialize 后由框架把本模块
+//      .so 从内存卸载, 避免被其它加固壳(电信/翼支付等)扫到注入库;
+//   2. 目标判定以 zygote 传入的 nice_name 为准; 双开/虚拟空间里 /proc/self/cmdline
+//      可能是宿主进程名, 因此 cmdline 只作旁证, 二者任一匹配即视为目标, 不再用
+//      cmdline 做硬性拒绝门槛;
+//   3. 全程不加载任何 Xposed 类, 规避壳的 de.robv.android.xposed 注入检测。
 
 #include <jni.h>
 #include <android/log.h>
@@ -25,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "zygisk.hpp"
 
@@ -39,7 +42,6 @@ using zygisk::ServerSpecializeArgs;
 static const char *TARGET_PKG = "com.greenpoint.android.mc10086.activity";
 static const char *H_CLASS    = "com.secneo.apkwrapper.H";
 
-static bool    g_isTarget = false;
 static JavaVM *g_vm       = nullptr;
 
 // 壳注册的原始 gha 实现
@@ -140,36 +142,83 @@ static bool installHook(JNIEnv *env) {
     return true;
 }
 
+// 读 /proc/self/cmdline 第一段(进程名/包名), 仅作旁证
+static bool cmdlineIsTarget() {
+    char buf[256] = {0};
+    FILE *f = fopen("/proc/self/cmdline", "r");
+    if (f == nullptr) return false;
+    size_t r = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (r == 0) return false;
+    buf[r] = 0;
+
+    const size_t tlen = strlen(TARGET_PKG);
+    if (strncmp(buf, TARGET_PKG, tlen) != 0) return false;
+    char after = buf[tlen];
+    return after == 0 || after == ':';
+}
+
+static bool niceNameIsTarget(JNIEnv *env, jstring nice_name) {
+    if (env == nullptr || nice_name == nullptr) return false;
+    const char *nice = env->GetStringUTFChars(nice_name, nullptr);
+    if (nice == nullptr) return false;
+    bool hit = (strncmp(nice, TARGET_PKG, strlen(TARGET_PKG)) == 0);
+    env->ReleaseStringUTFChars(nice_name, nice);
+    return hit;
+}
+
 class MCHookModule : public zygisk::ModuleBase {
 public:
     void onLoad(Api *api, JNIEnv *env) override {
-        (void) api;
-        env->GetJavaVM(&g_vm);
+        this->api = api;
+        if (env != nullptr) {
+            env->GetJavaVM(&g_vm);
+        }
     }
 
     void preAppSpecialize(AppSpecializeArgs *args) override {
-        if (args->nice_name == nullptr) return;
+        bool envOk = false;
         JNIEnv *env = nullptr;
-        if (g_vm == nullptr || g_vm->GetEnv((void **) &env, JNI_VERSION_1_6) != JNI_OK) {
-            return;
+        if (g_vm != nullptr && g_vm->GetEnv((void **) &env, JNI_VERSION_1_6) == JNI_OK) {
+            envOk = true;
+            m_isTarget = niceNameIsTarget(env, args->nice_name);
+        } else {
+            m_isTarget = false;
         }
-        const char *nice = env->GetStringUTFChars(args->nice_name, nullptr);
-        if (nice != nullptr) {
-            g_isTarget = (strncmp(nice, TARGET_PKG, strlen(TARGET_PKG)) == 0);
-            if (g_isTarget) LOGI("target process matched: %s", nice);
-            env->ReleaseStringUTFChars(args->nice_name, nice);
+
+        // 只有在确定是“非目标”时才申请卸载自身; 拿不准(GetEnv 失败)时不设,
+        // 留待 post 阶段再判定, 避免把目标进程误 dlclose。
+        if (envOk && !m_isTarget) {
+            if (api != nullptr) {
+                api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            }
+        } else if (m_isTarget) {
+            LOGI("target process matched by nice_name");
         }
     }
 
-    void postAppSpecialize(const AppSpecializeArgs *) override {
-        if (!g_isTarget) return;
+    void postAppSpecialize(const AppSpecializeArgs *args) override {
         JNIEnv *env = nullptr;
         if (g_vm == nullptr || g_vm->GetEnv((void **) &env, JNI_VERSION_1_6) != JNI_OK) {
             LOGE("postAppSpecialize: no JNIEnv");
             return;
         }
+
+        bool byNice = niceNameIsTarget(env, args->nice_name);
+        bool byCmd  = cmdlineIsTarget();
+        if (!byNice && !byCmd) {
+            // 非目标: 不安装挂钩
+            return;
+        }
+        if (byCmd && !byNice) {
+            LOGI("target process matched by cmdline");
+        }
         installHook(env);
     }
+
+private:
+    Api *api = nullptr;
+    bool m_isTarget = false;
 };
 
 REGISTER_ZYGISK_MODULE(MCHookModule)

@@ -4,6 +4,8 @@
 
 > 纯 native 实现，不加载任何 Xposed / LSPosed 类。
 
+**v1.3（当前）**：非目标进程在 `preAppSpecialize` 标记 `DLCLOSE_MODULE_LIBRARY`，postSpecialize 后由框架把本模块 `.so` 从内存卸载，避免被其它加固壳（电信 / 翼支付等）扫到注入库；目标判定以 zygote 传入的 `nice_name` 为准，`/proc/self/cmdline` 仅作旁证（双开/虚拟空间里 cmdline 可能是宿主进程名），二者任一匹配即装挂钩；同时提供 arm64-v8a 与 armeabi-v7a 两个架构。
+
 ---
 
 ## 背景
@@ -96,7 +98,7 @@ MCHook: intercepted register of H.gha, orig=0x7337b3c7a4
 ## 已知限制
 
 - **只针对 `appmo` 一个维度**：`root` / `frida` / `xposed` / `proxy` 等检测仍然正常工作。如果需要对目标 App 完全「隐身」，把 `my_gha` 里的 key 判断去掉即可（等于所有风险项都返回安全），但这会让壳的整套环境防护失效。
-- **仅 arm64-v8a**：32 位需要在 `build.sh` 里增加 armv7 / x86_64 目标。
+- **架构**：随包提供 arm64-v8a 与 armeabi-v7a；x86_64 需在 `build.sh` 里再补一个目标。
 - 壳更新后如果 `H.gha` 改名或改签名，需要同步调整 `my_RegisterNatives` 里的匹配条件。
 - 依赖 Zygisk 注入；部分设备上 Zygisk 与 LSPosed 共存时需注意模块加载顺序。
 
