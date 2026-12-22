@@ -4,7 +4,7 @@
 # 用法:
 #   ./build.sh              编译 + 打包
 #   ./build.sh compile      只编译
-#   ./build.sh package      只打包（需已有 zygisk/arm64-v8a.so）
+#   ./build.sh package      只打包（需已有 zygisk/*.so）
 #
 # 需要 Android NDK r26+，通过 ANDROID_NDK_HOME 指定，
 # 或放在 ANDROID_HOME/ndk/<version> 下。
@@ -18,7 +18,6 @@ API="${API:-26}"
 OUT_ZIP="${OUT_ZIP:-mchook.zip}"
 
 # ---------- 定位 NDK ----------
-# 找到某个 NDK 目录下可用的 clang++（Windows 下带 .cmd 后缀）
 find_cxx() {
     local ndk="$1" tag="$2" pat="$3"
     local bin="$ndk/toolchains/llvm/prebuilt/$tag/bin"
@@ -36,7 +35,6 @@ find_ndk() {
     [ -n "${ANDROID_NDK_ROOT:-}" ] && candidates+=("$ANDROID_NDK_ROOT")
     local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
     if [ -n "$sdk" ] && [ -d "$sdk/ndk" ]; then
-        # 版本号从高到低，逐个试
         while IFS= read -r d; do candidates+=("$sdk/ndk/$d"); done \
             < <(ls -1 "$sdk/ndk" 2>/dev/null | sort -Vr)
     fi
@@ -53,31 +51,50 @@ case "$(uname -s)" in
 esac
 
 NDK=""
-CXX=""
+CXX_ARM64=""
+CXX_ARMV7=""
 while read -r cand; do
     [ -n "$cand" ] || continue
-    # 优先精确匹配 API 级别，退化为任意 aarch64 clang++
-    if CXX="$(find_cxx "$cand" "$HOST_TAG" "aarch64-linux-android${API}-clang++*")"; then
-        NDK="$cand"; break
+    if [ -z "$CXX_ARM64" ]; then
+        CXX_ARM64="$(find_cxx "$cand" "$HOST_TAG" "aarch64-linux-android${API}-clang++*")" || true
     fi
-    if CXX="$(find_cxx "$cand" "$HOST_TAG" "aarch64-linux-android*-clang++*")"; then
+    if [ -z "$CXX_ARMV7" ]; then
+        CXX_ARMV7="$(find_cxx "$cand" "$HOST_TAG" "armv7a-linux-androideabi${API}-clang++*")" || true
+    fi
+    if [ -n "$CXX_ARM64" ] && [ -n "$CXX_ARMV7" ]; then
         NDK="$cand"; break
     fi
 done < <(find_ndk)
 
-[ -n "$CXX" ] || { echo "错误: 找不到 Android NDK 编译器，请设置 ANDROID_NDK_HOME"; exit 1; }
+[ -n "$CXX_ARM64" ] || { echo "错误: 找不到 arm64 NDK 编译器，请设置 ANDROID_NDK_HOME"; exit 1; }
 echo "NDK: $NDK"
-echo "CXX: $CXX"
+echo "CXX arm64: $CXX_ARM64"
+echo "CXX armv7: ${CXX_ARMV7:-<skipped>}"
+
+STRIP="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-strip"
 
 # ---------- 编译 ----------
-compile() {
-    echo ">>> 编译 arm64-v8a"
-    "$CXX" -shared -fPIC -O2 -std=c++17 \
+compile_one() {
+    local cxx="$1" abi="$2"
+    echo ">>> 编译 $abi"
+    "$cxx" -shared -fPIC -O2 -std=c++17 \
         -I zygisk \
-        -o zygisk/arm64-v8a.so \
+        -o "zygisk/${abi}.so" \
         zygisk/module.cpp \
         -llog -static-libstdc++ -fvisibility=hidden
-    echo "    产物: zygisk/arm64-v8a.so ($(wc -c < zygisk/arm64-v8a.so) 字节)"
+    if [ -x "$STRIP" ]; then
+        "$STRIP" --strip-unneeded "zygisk/${abi}.so"
+    fi
+    echo "    产物: zygisk/${abi}.so ($(wc -c < "zygisk/${abi}.so") 字节)"
+}
+
+compile() {
+    compile_one "$CXX_ARM64" arm64-v8a
+    if [ -n "$CXX_ARMV7" ]; then
+        compile_one "$CXX_ARMV7" armeabi-v7a
+    else
+        echo "    提示: 未找到 armv7 编译器，仅打包 arm64-v8a"
+    fi
 }
 
 # ---------- 打包 ----------
@@ -88,12 +105,12 @@ package() {
     mkdir -p pkg/zygisk
     cp module.prop pkg/
     cp zygisk/arm64-v8a.so pkg/zygisk/
+    [ -f zygisk/armeabi-v7a.so ] && cp zygisk/armeabi-v7a.so pkg/zygisk/
 
     rm -f "$OUT_ZIP"
     if command -v zip >/dev/null 2>&1; then
         ( cd pkg && zip -qr "../$OUT_ZIP" . )
     else
-        # 没有 zip 命令时用 python 打包（Windows/Git Bash 常见）
         python - "$OUT_ZIP" <<'PY'
 import os, sys, zipfile
 out = sys.argv[1]

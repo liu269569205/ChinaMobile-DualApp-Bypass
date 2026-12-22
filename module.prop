@@ -1,6 +1,6 @@
 id=mchook
 name=MCHook (中国移动环境检测绕过)
-version=v1.0
-versionCode=1
+version=v1.3
+versionCode=4
 author=lj
-description=将壳 SecNeo 的 native 检测 com.secneo.apkwrapper.H.gha("appmo") 强制返回 0，使中国移动在双开空间(XSpace/999)内通过"应用多开"检测。不加载任何 Xposed 类，规避壳的注入检测。
+description=将壳 SecNeo 的 native 检测 com.secneo.apkwrapper.H.gha("appmo") 强制返回 0，使中国移动在双开空间(XSpace/999)内通过"应用多开"检测。非目标进程自动卸载本模块，不污染其它 App；不加载任何 Xposed 类，规避壳的注入检测。Zygisk native 版，经 RegisterNatives 换指针拦截。
